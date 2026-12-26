@@ -9,10 +9,10 @@ body.overlay{padding:6px}body.overlay h1{font-size:1.1rem}body.overlay .card{pad
 <p class="muted">A shared view of positions available to the host’s game. Select the current map to show a fixed map background. Some players may be missing.</p>
 <div class="card notice">Only connect with someone you trust. Both devices contact Google’s public STUN service to find a route; connection codes may contain network addresses. No gameplay data is sent until the direct connection is open. Some networks require a relay and cannot connect with this version.</div>
 <section id="host" class="card hidden">
-<h2>Host — on your PC</h2><p>1. Start CS2 and the CS2 Local Overlay. Then create a code and send it to your brother.</p>
+<h2>Host — on your PC</h2><p>1. Start CS2 and the CS2 Local Overlay. Create a separate host code for each viewer, one at a time.</p>
 <button id="create">Create host code</button>
 <label for="offerOut">Host code</label><textarea id="offerOut" readonly placeholder="The code appears here"></textarea><button id="copyOffer">Copy host code</button>
-<p>2. Paste the reply code from your brother, then click Connect.</p><label for="answerIn">Brother’s reply code</label><textarea id="answerIn"></textarea><button id="accept">Connect</button>
+<p>2. Paste that viewer’s reply code and click Connect. Repeat for the next viewer.</p><label for="answerIn">Viewer’s reply code</label><textarea id="answerIn"></textarea><button id="accept">Connect</button><div id="hostPeers" aria-live="polite"></div>
 </section>
 <section id="guest" class="card hidden">
 <h2>Viewer — on your brother’s screen</h2><p>1. Paste the host code he sends you, then create a reply.</p>
@@ -31,6 +31,7 @@ if(new URLSearchParams(location.search).get('overlay')==='1')document.body.class
 $(host ? 'host' : 'guest').classList.remove('hidden');
 const status = $('status'), detail = $('detail');
 let pc = null, dc = null, timer = null, lastMessage = 0;
+let hostSessions = [], hostPending = null, hostNumber = 0, hostFetching = false;
 let data = {local:-1,players:[]};
 let playerOptions = '';
 let knownTeams = new Map();
@@ -38,7 +39,7 @@ const maps = {"de_dust2":{"pos_x":-2476.0,"pos_y":3239.0,"scale":4.4,"image":"da
 const mapImages = {};
 for (const [name, info] of Object.entries(maps)) {const opt=document.createElement('option');opt.value=name;opt.textContent=name; $('mapSelect').append(opt);const image=new Image();image.onload=()=>{if($('mapSelect').value===name)render();};image.src=info.image;mapImages[name]=image;}
 function textStatus(s, d) { status.textContent = s; if (d !== undefined) detail.textContent = d; }
-function clean() { knownTeams.clear(); if(timer) clearInterval(timer); timer=null; if(dc) dc.close(); dc=null; if(pc) pc.close(); pc=null; data={local:-1,players:[]}; lastMessage=0; render(); }
+function clean() { knownTeams.clear(); if(timer) clearInterval(timer); timer=null; if(host){for(const session of [...hostSessions])removeHostSession(session);hostPending=null;} if(dc) dc.close(); dc=null; if(pc) pc.close(); pc=null; data={local:-1,players:[]}; lastMessage=0; render(); }
 function encode(d) { return btoa(unescape(encodeURIComponent(JSON.stringify(d)))); }
 function decode(s, expected) { const d=JSON.parse(decodeURIComponent(escape(atob(s.trim())))); if(!d || d.type!==expected || typeof d.sdp!=='string' || d.sdp.length>100000) throw Error('Invalid connection code'); return d; }
 function createPeer() {
@@ -76,12 +77,16 @@ async function gather(peer) {
   });
 }
 async function run(button, fn){button.disabled=true;try{await fn();}catch(e){textStatus('Could not connect',e.message || String(e));}finally{button.disabled=false;}}
-$('create').onclick=()=>run($('create'),async()=>{clean();const p=createPeer();attach(p.createDataChannel('radar'));await p.setLocalDescription(await p.createOffer());textStatus('Preparing host code…');await gather(p);$('offerOut').value=encode(p.localDescription);textStatus('Host code ready','Send it only to your brother.');});
+function updateHostStatus(){const connected=hostSessions.filter(s=>s.channel.readyState==='open').length;textStatus(connected?`Connected: ${connected} viewer${connected===1?'':'s'}`:'Not connected',connected?'Keep the game, overlay and this page open.':'Create a host code for each viewer.');}
+function refreshHostSessions(){const box=$('hostPeers');box.replaceChildren();for(const session of hostSessions){const row=document.createElement('div');row.className='row';const label=document.createElement('span');label.textContent=`Viewer ${session.number}: ${session.channel.readyState==='open'?'Connected':session.pc.connectionState==='failed'?'Connection failed':'Connecting / waiting for reply'}`;const button=document.createElement('button');button.textContent=`Disconnect viewer ${session.number}`;button.onclick=()=>removeHostSession(session);row.append(label,button);box.append(row);}updateHostStatus();}
+function removeHostSession(session){if(!hostSessions.includes(session))return;hostSessions=hostSessions.filter(s=>s!==session);if(hostPending===session)hostPending=null;session.channel.onclose=null;session.pc.onconnectionstatechange=null;session.channel.close();session.pc.close();if(!hostSessions.some(s=>s.channel.readyState==='open')&&timer){clearInterval(timer);timer=null;}refreshHostSessions();}
+function startHostUpdates(){if(timer)return;timer=setInterval(async()=>{if(hostFetching)return;const open=hostSessions.filter(s=>s.channel.readyState==='open'&&s.channel.bufferedAmount<=65536);if(!open.length)return;hostFetching=true;try{const response=await fetch('snapshot',{cache:'no-store'});if(!response.ok)return;const body=await response.text();if(body.length>=65536)return;receiveSnapshot(body);for(const session of open){try{if(hostSessions.includes(session)&&session.channel.readyState==='open')session.channel.send(body);}catch(_){}}}catch(e){textStatus('Local connection problem','Check that the local radar host is still running.');}finally{hostFetching=false;}},150);}
+$('create').onclick=()=>run($('create'),async()=>{if(hostPending)throw Error('Finish connecting or disconnect the current viewer first.');if(hostSessions.length>=8)throw Error('This host supports up to 8 viewers.');const p=new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'}]});const channel=p.createDataChannel('radar');const session={pc:p,channel,number:++hostNumber};hostSessions.push(session);hostPending=session;channel.onopen=()=>{startHostUpdates();refreshHostSessions();};channel.onclose=()=>removeHostSession(session);p.onconnectionstatechange=()=>refreshHostSessions();$('offerOut').value='';$('answerIn').value='';refreshHostSessions();try{await p.setLocalDescription(await p.createOffer());textStatus('Preparing host code…');await gather(p);if(hostPending!==session)return;$('offerOut').value=encode(p.localDescription);textStatus(`Host code ready for viewer ${session.number}`,'Send this code only to that viewer.');}catch(e){removeHostSession(session);throw e;}});
 $('answer').onclick=()=>run($('answer'),async()=>{const offer=decode($('offerIn').value,'offer');clean();const p=createPeer();p.ondatachannel=e=>attach(e.channel);await p.setRemoteDescription(offer);await p.setLocalDescription(await p.createAnswer());textStatus('Preparing reply code…');await gather(p);$('answerOut').value=encode(p.localDescription);textStatus('Reply code ready','Send it back to the host.');});
-$('accept').onclick=()=>run($('accept'),async()=>{if(!pc)throw Error('Create a host code first.');await pc.setRemoteDescription(decode($('answerIn').value,'answer'));textStatus('Connecting…');});
+$('accept').onclick=()=>run($('accept'),async()=>{const session=hostPending;if(!session)throw Error('Create a host code first.');await session.pc.setRemoteDescription(decode($('answerIn').value,'answer'));if(hostPending===session)hostPending=null;refreshHostSessions();});
 async function copy(id){const field=$(id);field.focus();field.select();try{await navigator.clipboard.writeText(field.value);textStatus('Copied','Send the code through your usual private chat.');}catch(e){textStatus('Copy the selected text','Press Ctrl+C to copy it.');}}
 $('copyOffer').onclick=()=>copy('offerOut');$('copyAnswer').onclick=()=>copy('answerOut');
-$('disconnect').onclick=()=>{clean();textStatus('Disconnected','No positions are being sent.');};
+$('disconnect').onclick=()=>{clean();textStatus('Disconnected',host?'All viewers disconnected.':'No positions are being received.');};
 $('focus').onchange=render;$('scale').onchange=render;$('snaplines').onchange=render;$('viewMode').onchange=render;$('mapSelect').onchange=()=>{if($('mapSelect').value)$('viewMode').value='map';render();};
 function render(){
  const c=$('map'),ctx=c.getContext('2d'),w=c.width,h=c.height,cx=w/2,cy=h/2,r=w*.43;
